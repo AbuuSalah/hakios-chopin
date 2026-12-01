@@ -25,12 +25,30 @@
 #include "msdc.h"
 #include "mtkspi.h"
 #include "tcm.h"
+#include "block_storage.h"
 #include "../xnuloader/identity.h"
 
+/*
+ * Chopin is UFS-only for this loader. Keep a full Chopin build disabled until it has a reviewed
+ * read-only UFS provider AND a complete Chopin runtime profile. The generic non-smoke profile
+ * below still carries X6826B/Apple identity, memory, and peripheral assumptions; removing only
+ * the storage guard would silently build the wrong target. CHOPIN_SMOKE uses a separate minimal
+ * profile and never initializes storage.
+ */
+#if defined(CHOPIN_TARGET) && !defined(CHOPIN_SMOKE)
+#error "Chopin full boot is disabled until UFS and all Chopin memory/DT/peripheral profiles are reviewed"
+#endif
+
+/* The Chopin smoke target uses only a runtime-reported contiguous RAM window. */
+#ifdef CHOPIN_SMOKE
+#define XNU_PHYS_BASE       0x140000000ULL
+#define XNU_MEM_SIZE        0x0dafd0000ULL
+#else
 /* XNU's view of memory: one contiguous range that nothing else (LK, Android, TEE, ATF, the
- * framebuffer) uses; 0xc0000000-0xfe000000 is free DRAM on this board. */
+ * framebuffer) uses; 0xc0000000-0xfe000000 is free DRAM on the X6826B. */
 #define XNU_PHYS_BASE       0xc0000000ULL
 #define XNU_MEM_SIZE        0xfe000000ULL       /* up to dramc-rk1 at 0x1bffff000; room for the system image */
+#endif
 /* Where the system image is put, clear of the kernel, as xnuloader does it (RESIDENT_RD_OFFSET). */
 #define SYSTEM_PA           (XNU_PHYS_BASE + 0x08000000ULL)
 #define SYSTEM_PART         "xnusys"
@@ -62,7 +80,11 @@
  * it -- which is how a 15 minute run stayed on the Apple logo.
  */
 #ifndef XNU_CORES
+#ifdef CHOPIN_SMOKE
+#define XNU_CORES           1
+#else
 #define XNU_CORES           4
+#endif
 #endif
 _Static_assert(XNU_CORES >= 1 && XNU_CORES <= 7, "one core at least, and one left for the watcher");
 
@@ -79,7 +101,11 @@ static const uint8_t core_order[8] = { 0, 7, 6, 1, 2, 3, 4, 5 };
 #endif
 /* loader_return_after: XNU comes back by itself after that long, with its log (loader_return.c) */
 #ifndef XNU_RETURN_AFTER
+#ifdef CHOPIN_SMOKE
+#define XNU_RETURN_AFTER    "5"
+#else
 #define XNU_RETURN_AFTER    "0"
+#endif
 #endif
 /* 1: always start XNU (tools/xnu-cycle.sh); 0: Android unless asked once (tools/boot-xnu.sh). */
 /* 1: look at the touch screen's SPI and report, then go back to Android (no XNU). */
@@ -128,7 +154,11 @@ static const uint8_t core_order[8] = { 0, 7, 6, 1, 2, 3, 4, 5 };
  * wired from the start, and three and a half minutes of every boot (run 320).
  */
 #ifndef XNU_ROOT_EMMC
+#ifdef CHOPIN_SMOKE
+#define XNU_ROOT_EMMC       0
+#else
 #define XNU_ROOT_EMMC       1
+#endif
 #endif
 #if XNU_ROOT_EMMC
 #define XNU_ROOT_ARG        "rd=md0 emmc_root=1"     /* (rd=md0 for libignition's "ramdisk" boot) */
@@ -136,14 +166,26 @@ static const uint8_t core_order[8] = { 0, 7, 6, 1, 2, 3, 4, 5 };
 #define XNU_ROOT_ARG        "rd=md0"
 #endif
 #if XNU_VERBOSE
+#ifdef CHOPIN_SMOKE
+#define XNU_BOOT_ARGS       "debug=0x8 cpus=1 " XNU_ROOT_ARG " loader_return_after=5"
+#else
 #define XNU_BOOT_ARGS       "debug=0x8 serial=3 " XNU_ROOT_ARG " -v " XNU_EXTRA_ARGS " loader_return_after=" XNU_RETURN_AFTER
+#endif
+#else
+#ifdef CHOPIN_SMOKE
+#define XNU_BOOT_ARGS       "debug=0x8 cpus=1 " XNU_ROOT_ARG " loader_return_after=5"
 #else
 #define XNU_BOOT_ARGS       "debug=0x8 serial=3 " XNU_ROOT_ARG " " XNU_EXTRA_ARGS " loader_return_after=" XNU_RETURN_AFTER
+#endif
 #endif
 
 #define CHAIN_OFFSET        0x40000u
 #define KERNEL_PA           0x40080000ULL
+#ifdef CHOPIN_SMOKE
+#define CHAIN_STUB_PA       0x40078000ULL
+#else
 #define CHAIN_STUB_PA       0x4a000000ULL
+#endif
 
 /* Run state, kept in DRAM across the watchdog reset (three copies: a bit may flip). */
 #define MARKER_PA           0x80000000ULL
@@ -307,20 +349,6 @@ size_t strlen(const char *s)
 	return len;
 }
 
-/* 0 when the first n bytes are the same; device memory, so byte by byte. */
-static int memcmp_n(const volatile void *a, const void *b, size_t n)
-{
-	const volatile uint8_t *x = a;
-	const uint8_t *y = b;
-
-	for (size_t i = 0; i < n; i++) {
-		if (x[i] != y[i]) {
-			return 1;
-		}
-	}
-	return 0;
-}
-
 int strcmp(const char *s1, const char *s2)
 {
 	while (*s1 && *s1 == *s2) {
@@ -344,11 +372,16 @@ static void uart_putc(char c)
 
 static void out_putc(char c)
 {
+#ifdef CHOPIN_SMOKE
+	fbcon_putc(c);
+	__asm__ volatile("dsb sy" ::: "memory");
+#else
 	if (c == '\n') {
 		uart_putc('\r');
 	}
 	uart_putc(c);
 	dbg_putc(c);
+#endif
 }
 
 static void out(const char *s)
@@ -357,6 +390,53 @@ static void out(const char *s)
 		out_putc(*s++);
 	}
 }
+
+#ifdef CHOPIN_SMOKE
+/*
+ * Temporary on-screen diagnostic console for Chopin. These values are from the current
+ * HyperOS live FDT/sysfs capture: framebuffer [0x7b420000,0x7dc00000), stride 4352,
+ * virtual size 1088x7200, pan 0,0, 32 bpp. This writes only the verified framebuffer carveout;
+ * it does not access display-controller registers, UART, pstore, pmsg, or other reserved memory.
+ */
+#define CHOPIN_DIAG_FB_BASE       0x7b420000ULL
+#define CHOPIN_DIAG_FB_SIZE       0x027e0000ULL
+#define CHOPIN_DIAG_FB_PITCH      4352u
+#define CHOPIN_DIAG_FB_WIDTH      1088u
+#define CHOPIN_DIAG_FB_HEIGHT     7200u
+#define CHOPIN_DIAG_CLEAR_ROWS    400u
+#define CHOPIN_DIAG_HOLD_MS       15000u
+_Static_assert((uint64_t)CHOPIN_DIAG_FB_PITCH * CHOPIN_DIAG_FB_HEIGHT <= CHOPIN_DIAG_FB_SIZE,
+    "Chopin framebuffer geometry exceeds its FDT reservation");
+
+static void chopin_diag_init(void)
+{
+	fbc.base = CHOPIN_DIAG_FB_BASE;
+	fbc.pitch = CHOPIN_DIAG_FB_PITCH;
+	fbc.w = CHOPIN_DIAG_FB_WIDTH;
+	fbc.h = CHOPIN_DIAG_CLEAR_ROWS;
+	fbc.x = 0;
+	fbc.y = fbc.top = 0;
+	fbc.scale = 1;
+	fbc.fg = 0xffffffffu;
+	fbc.bg = 0xff000000u;
+	fb_rect(0, 0, CHOPIN_DIAG_FB_WIDTH, CHOPIN_DIAG_CLEAR_ROWS, 0xff000000u);
+	dcache_clean_range(CHOPIN_DIAG_FB_BASE, (uint64_t)CHOPIN_DIAG_FB_PITCH * CHOPIN_DIAG_CLEAR_ROWS);
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+
+static void chopin_diag_flush(void)
+{
+	dcache_clean_range(CHOPIN_DIAG_FB_BASE, (uint64_t)CHOPIN_DIAG_FB_PITCH * CHOPIN_DIAG_CLEAR_ROWS);
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+
+static void chopin_diag_hold(void)
+{
+	out("Hold this screen and photograph the diagnostic text. Returning to Android in 15 seconds.\n");
+	chopin_diag_flush();
+	dbg_delay_ms(CHOPIN_DIAG_HOLD_MS);
+}
+#endif
 
 static void out_hex(uint64_t v)
 {
@@ -452,10 +532,18 @@ static void display_alpha_off(void)
 static const struct payload_header *payload_find(void)
 {
 	const volatile uint64_t *hdr = (const volatile uint64_t *)_start;
-	uint64_t off = hdr[6]; /* res3 */
+	uint64_t off = hdr[6]; /* res4: custom loader's XNUP offset */
+	uint64_t total = hdr[2]; /* Linux Image image_size, set by tools/chainboot.py */
+	if (total < CHAIN_OFFSET || off < CHAIN_OFFSET || off > total ||
+	    total - off < sizeof(struct payload_header)) {
+		return NULL;
+	}
 	const struct payload_header *ph = (const struct payload_header *)((uint64_t)_start + off);
 
 	if (off == 0 || (off & 15) || ph->magic != PAYLOAD_MAGIC) {
+		return NULL;
+	}
+	if (ph->size > total - off - sizeof(*ph)) {
 		return NULL;
 	}
 	return ph;
@@ -469,22 +557,35 @@ static int parse_payload(struct payload_info *pi)
 	if (!ph) {
 		return 0;
 	}
-	const uint8_t *p = (const uint8_t *)(ph + 1), *pend = p + ph->size;
-	while (p + sizeof(struct payload_entry) <= pend) {
+	const uint8_t *p = (const uint8_t *)(ph + 1);
+	uint64_t remaining = ph->size;
+	while (remaining >= sizeof(struct payload_entry)) {
 		const struct payload_entry *e = (const struct payload_entry *)p;
 		if (e->name[0] == 0) {
-			break;
+			return pi->kernel && pi->kernel_size &&
+			    ((const struct mach_header_64 *)pi->kernel)->magic == MH_MAGIC_64;
+		}
+		int terminated = 0;
+		for (unsigned i = 0; i < sizeof(e->name); i++) {
+			if (e->name[i] == 0) { terminated = 1; break; }
+		}
+		uint64_t padded = ((uint64_t)e->size + 15) & ~15ULL;
+		if (!terminated || e->reserved != 0 || padded > remaining - sizeof(*e)) {
+			return 0;
 		}
 		if (strcmp(e->name, "kernel") == 0) {
+			if (pi->kernel) return 0;
 			pi->kernel = p + sizeof(*e);
 			pi->kernel_size = e->size;
 		} else if (strcmp(e->name, "ramdisk") == 0) {
+			if (pi->ramdisk) return 0;
 			pi->ramdisk = p + sizeof(*e);
 			pi->ramdisk_size = e->size;
 		}
-		p += sizeof(*e) + ((e->size + 15) & ~15u);
+		p += sizeof(*e) + padded;
+		remaining -= sizeof(*e) + padded;
 	}
-	return pi->kernel != NULL && ((const struct mach_header_64 *)pi->kernel)->magic == MH_MAGIC_64;
+	return 0;
 }
 
 static void find_syms(const uint8_t *kernel, struct xnu_syms *s)
@@ -537,108 +638,148 @@ static uint64_t kva_to_pa(uint64_t va)
 	return va + XNU_SLIDE;
 }
 
+/* Reject malformed or out-of-window Mach-O load commands before they can write to DRAM. */
+static int valid_xnu_macho(const struct payload_info *pi)
+{
+	if (pi->kernel_size < sizeof(struct mach_header_64)) return 0;
+	const struct mach_header_64 *mh = (const struct mach_header_64 *)pi->kernel;
+	if (mh->magic != MH_MAGIC_64 || mh->cputype != 0x0100000c || mh->ncmds > 4096 ||
+	    mh->sizeofcmds > pi->kernel_size - sizeof(*mh)) return 0;
+	const uint8_t *cur = (const uint8_t *)(mh + 1);
+	const uint8_t *end = cur + mh->sizeofcmds;
+	uint64_t entry = 0;
+	int entry_executable = 0;
+	for (uint32_t i = 0; i < mh->ncmds; i++) {
+		if ((uint64_t)(end - cur) < sizeof(struct load_command)) return 0;
+		const struct load_command *lc = (const struct load_command *)cur;
+		if (lc->cmdsize < sizeof(*lc) || lc->cmdsize > (uint64_t)(end - cur)) return 0;
+		if (lc->cmd == LC_SEGMENT_64) {
+			if (lc->cmdsize < sizeof(struct segment_command_64)) return 0;
+			const struct segment_command_64 *sg = (const void *)lc;
+			if (sg->fileoff > pi->kernel_size || sg->filesize > pi->kernel_size - sg->fileoff ||
+			    sg->vmsize < sg->filesize || sg->vmaddr + sg->vmsize < sg->vmaddr) return 0;
+			if (sg->vmsize) {
+				uint64_t pa = kva_to_pa(sg->vmaddr), limit = XNU_PHYS_BASE + XNU_MEM_SIZE;
+				if (pa < XNU_PHYS_BASE || pa > limit || sg->vmsize > limit - pa) return 0;
+			}
+		} else if (lc->cmd == LC_UNIXTHREAD) {
+			if (entry || lc->cmdsize < 16 + 33 * sizeof(uint64_t)) return 0;
+			entry = ((const uint64_t *)(cur + 16))[32];
+		} else if (lc->cmd == LC_SYMTAB) {
+			if (lc->cmdsize < sizeof(struct symtab_command)) return 0;
+			const struct symtab_command *st = (const void *)lc;
+			uint64_t symbytes = (uint64_t)st->nsyms * sizeof(struct nlist_64);
+			if (st->symoff > pi->kernel_size || symbytes > pi->kernel_size - st->symoff ||
+			    st->stroff > pi->kernel_size || st->strsize > pi->kernel_size - st->stroff) return 0;
+		}
+		cur += lc->cmdsize;
+	}
+	if (cur != end || !entry) return 0;
+	cur = (const uint8_t *)(mh + 1);
+	for (uint32_t i = 0; i < mh->ncmds; i++) {
+		const struct load_command *lc = (const struct load_command *)cur;
+		if (lc->cmd == LC_SEGMENT_64) {
+			const struct segment_command_64 *sg = (const void *)lc;
+			if ((sg->initprot & 4u) && entry >= sg->vmaddr && entry - sg->vmaddr < sg->vmsize)
+				entry_executable = 1;
+		}
+		cur += lc->cmdsize;
+	}
+	return entry_executable;
+}
+
 
 /* ---- the system image, on the flash ---- */
 
-/*
- * userland/system.apfs is the root XNU mounts (md0), 2.6 GB of it: too large for a boot image,
- * so it lives in its own partition (tools/gpt-carve.py made "xnusys" out of the end of userdata)
- * and is read into DRAM here. The payload's small root.apfs stays the second disk (md1).
- */
-static uint8_t gpt_entries[128 * 128] __attribute__((aligned(16)));
-static uint8_t sector_buf[512] __attribute__((aligned(16)));
+/* ---- block storage and the system image ---- */
 
-/* The partition's first block and length, by the name in the GPT. */
-static int gpt_find(const char *name, uint64_t *lba, uint64_t *blocks)
+/* The root image is too large for boot.img. Read it from a block device into SYSTEM_PA. */
+#define STORAGE_BLOCK_MAX   4096u
+#define STORAGE_READ_MAX    4096u
+#define APFS_BLOCK_MAX      65536u
+
+static int emmc_read_blocks(void *context, uint64_t lba, uint32_t count, void *dst)
 {
-	if (!msdc_read(1, 1, sector_buf)) {
-		return 0;
-	}
-	if (memcmp_n(sector_buf, "EFI PART", 8)) {
-		return 0;
-	}
-	uint64_t ent_lba = *(volatile uint64_t *)(sector_buf + 72);
-	uint32_t count = *(volatile uint32_t *)(sector_buf + 80);
-	uint32_t size = *(volatile uint32_t *)(sector_buf + 84);
+	(void)context;
+	return msdc_read(lba, count, dst);
+}
 
-	if (count > 128 || size != 128) {
-		return 0;
-	}
-	if (!msdc_read(ent_lba, count * size / 512, gpt_entries)) {
-		return 0;
-	}
-	for (uint32_t i = 0; i < count; i++) {
-		const uint8_t *e = gpt_entries + i * size;
-		int same = 1;
+static const struct block_storage emmc_storage = {
+	.read_blocks = emmc_read_blocks,
+	.context = 0,
+	.block_size = 512,
+	.block_count = 0,
+};
 
-		for (int k = 0; same && name[k] != 0; k++) {
-			same = e[56 + 2 * k] == (uint8_t)name[k] && e[57 + 2 * k] == 0;
-		}
-		if (same && e[56 + 2 * (int)strlen(name)] == 0) {
-			uint64_t first = *(const volatile uint64_t *)(e + 32);
-			uint64_t last = *(const volatile uint64_t *)(e + 40);
-			if (first == 0 || last < first) {
-				return 0;
-			}
-			*lba = first;
-			*blocks = last - first + 1;
-			return 1;
-		}
-	}
-	return 0;
+#include "apfs_superblock.h"
+#include "gpt_readonly.h"
+
+static uint8_t gpt_entries[GPT_ENTRY_COUNT_MAX * GPT_ENTRY_SIZE] __attribute__((aligned(16)));
+static uint8_t sector_buf[STORAGE_BLOCK_MAX] __attribute__((aligned(16)));
+
+static uint32_t storage_le32(const uint8_t *p)
+{
+	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint64_t storage_le64(const uint8_t *p)
+{
+	return (uint64_t)storage_le32(p) | ((uint64_t)storage_le32(p + 4) << 32);
 }
 
 /* Reads the image into SYSTEM_PA; returns its length, 0 if there is none to read. */
-static uint64_t load_system_image(void)
+static uint64_t load_system_image(const struct block_storage *storage)
 {
-	uint64_t lba, blocks, size = 0, done = 0, t0 = dbg_ticks(), f = dbg_freq();
+	uint64_t lba, blocks, size = 0, at = 0, t0 = dbg_ticks(), f = dbg_freq();
+	uint64_t block_size = storage ? storage->block_size : 0;
 
-	if (!gpt_find(SYSTEM_PART, &lba, &blocks)) {
-		out("no " SYSTEM_PART " partition on the flash (or the GPT could not be read)\n");
+	if (block_size < 512 || block_size > STORAGE_BLOCK_MAX ||
+	    !gpt_find_partition(storage, SYSTEM_PART, sector_buf, sizeof(sector_buf),
+			 gpt_entries, sizeof(gpt_entries), &lba, &blocks)) {
+		out("no " SYSTEM_PART " partition (or unsupported block size / invalid GPT)\n");
 		return 0;
 	}
+	if (blocks > UINT64_MAX / block_size) {
+		out("partition size overflows byte range\n");
+		return 0;
+	}
+	uint64_t capacity_bytes = blocks * block_size;
 	out(SYSTEM_PART " at block ");
 	out_hex(lba);
 	out(", ");
-	out_dec(blocks / 2048);
+	out_dec(capacity_bytes / 1024 / 1024);
 	out(" MB\n");
 
-	/*
-	 * APFS: a container's superblock is at its first block -- "NXSB" at offset 32, then the
-	 * block size and how many blocks it has. An image may hold several containers back to
-	 * back (the cryptexes come that way), so follow them until one does not begin with NXSB.
-	 */
-	for (uint64_t at = 0;;) {
-		if (!msdc_read(lba + at / 512, 1, sector_buf)) {
-			out("cannot read it: ");
-			out(msdc_last.what);
+	/* APFS containers start with NXSB at byte 32; follow consecutive containers (e.g. cryptexes). */
+	for (;;) {
+		if (at >= capacity_bytes || at % block_size != 0 ||
+		    !storage_read_blocks(storage, lba + at / block_size, 1, sector_buf)) {
+			out("cannot read APFS header at byte ");
+			out_hex(at);
 			out("\n");
 			return 0;
 		}
-		if (*(volatile uint32_t *)(sector_buf + 32) != 0x4253584eu) { /* "NXSB" */
+		if (storage_le32(sector_buf + 32) != 0x4253584eu) /* "NXSB" */
 			break;
-		}
-		uint32_t bs = *(volatile uint32_t *)(sector_buf + 36);
-		uint64_t count = *(volatile uint64_t *)(sector_buf + 40);
-
-		if (bs < 512 || bs > 65536 || count == 0 || count > blocks) {
-			out("the APFS container at ");
-			out_dec(at / 1024 / 1024);
-			out(" MB says ");
-			out_dec(count);
-			out(" blocks of ");
-			out_dec(bs);
-			out(": that cannot be\n");
+		uint32_t apfs_block_size = storage_le32(sector_buf + 36);
+		uint64_t apfs_block_count = storage_le64(sector_buf + 40);
+		if (apfs_block_size < 4096 || apfs_block_size > APFS_BLOCK_MAX ||
+		    (apfs_block_size & (apfs_block_size - 1)) || apfs_block_size % block_size ||
+		    apfs_block_count == 0 || apfs_block_count > (capacity_bytes - at) / apfs_block_size ||
+		    !storage_apfs_superblock_ok(storage, lba, at, apfs_block_size, apfs_block_count,
+					       sector_buf, sizeof(sector_buf))) {
+			out("invalid APFS container at byte ");
+			out_hex(at);
+			out("\n");
 			return 0;
 		}
-		at += count * bs;
+		at += apfs_block_count * apfs_block_size;
 		size = at;
-		if (at >= blocks * 512) {
+		if (at >= capacity_bytes)
 			break;
-		}
 	}
 	if (size == 0) {
-		out("no APFS container there (write userland/system.apfs to it)\n");
+		out("no APFS container in " SYSTEM_PART " (populate it before boot)\n");
 		return 0;
 	}
 	out("APFS: ");
@@ -650,28 +791,34 @@ static uint64_t load_system_image(void)
 		out_dec(SYSTEM_MAX_MB);
 		out(" MB of it, as built)\n");
 	}
+	if (SYSTEM_PA < XNU_PHYS_BASE || SYSTEM_PA - XNU_PHYS_BASE > XNU_MEM_SIZE ||
+	    size > XNU_MEM_SIZE - (SYSTEM_PA - XNU_PHYS_BASE)) {
+		out("APFS image does not fit in the configured XNU memory window\n");
+		return 0;
+	}
 
 	out("reading ");
 	out_dec(size / 1024 / 1024);
 	out(" MB into ");
 	out_hex(SYSTEM_PA);
 	out(": ");
+	uint64_t total_blocks = (size + block_size - 1) / block_size;
+	uint64_t blocks_done = 0;
 	uint32_t last_shown = 0;
-	while (done < size) {
-		uint64_t left = (size - done + 511) / 512;
-		uint32_t n = left > 4096 ? 4096 : (uint32_t)left;   /* 2 MB at a time */
-
-		if (!msdc_read(lba + done / 512, n, (void *)(SYSTEM_PA + done))) {
-			out("\nfailed at ");
-			out_dec(done / 1024 / 1024);
-			out(" MB: ");
-			out(msdc_last.what);
-			out(" status ");
-			out_hex(msdc_last.status);
+	while (blocks_done < total_blocks) {
+		uint64_t left = total_blocks - blocks_done;
+		uint32_t n = left > STORAGE_READ_MAX ? STORAGE_READ_MAX : (uint32_t)left;
+		void *dst = (void *)(SYSTEM_PA + blocks_done * block_size);
+		if (!storage_read_blocks(storage, lba + blocks_done, n, dst)) {
+			out("\nblock read failed at image byte ");
+			out_hex(blocks_done * block_size);
 			out("\n");
 			return 0;
 		}
-		done += (uint64_t)n * 512;
+		blocks_done += n;
+		uint64_t done = blocks_done * block_size;
+		if (done > size)
+			done = size;
 		uint32_t pct = (uint32_t)(done * 100 / size);
 		if (pct >= last_shown + 10) {
 			last_shown = pct - pct % 10;
@@ -814,6 +961,62 @@ static void build_nvram_image(uint8_t *image)
 static uint32_t build_device_tree(uint64_t dt_pa, uint64_t rd_pa, uint64_t rd_size,
     uint64_t sys_pa, uint64_t sys_size)
 {
+#ifdef CHOPIN_SMOKE
+	/* Minimal, non-impersonating tree assembled only from Chopin live FDT/runtime evidence. */
+	struct dt_writer w = { .base = (uint8_t *)dt_pa, .cur = (uint8_t *)dt_pa, .depth = 0 };
+	uint64_t cntfrq = dbg_freq();
+	uint8_t seed[32];
+	for (unsigned i = 0; i < sizeof(seed); i++) {
+		seed[i] = (uint8_t)(dbg_ticks() >> (i & 7)) ^ (uint8_t)(i * 37);
+	}
+	dt_begin(&w, "device-tree");
+	dt_prop_str(&w, "manufacturer", "Xiaomi");
+	dt_prop_str(&w, "model", "POCO X3 GT (HakiOS smoke)");
+	dt_prop_str(&w, "compatible", "chopin,mt6891");
+	dt_prop_str(&w, "device_type", "chopin");
+	dt_prop_u32(&w, "#address-cells", 2);
+	dt_prop_u32(&w, "#size-cells", 2);
+	dt_begin(&w, "chosen");
+	dt_prop_str(&w, "darwin-board", "chopin");
+	dt_prop(&w, "random-seed", seed, sizeof(seed));
+	dt_prop_u64(&w, "dram-base", XNU_PHYS_BASE);
+	dt_prop_u64(&w, "dram-size", XNU_MEM_SIZE);
+	dt_prop_u32(&w, "debug-enabled", 1);
+	dt_prop_str(&w, "psci-method", "smc");
+	dt_end(&w);
+	dt_begin(&w, "memory-map");
+	if (rd_size) {
+		uint64_t rd_reg[2] = { rd_pa, rd_size };
+		dt_prop(&w, "RAMDisk", rd_reg, sizeof(rd_reg));
+	}
+	dt_end(&w);
+	dt_begin(&w, "cpus");
+	dt_begin(&w, "cpu0");
+	dt_prop_str(&w, "device_type", "cpu");
+	dt_prop_str(&w, "state", "running");
+	dt_prop_u32(&w, "reg", 0); /* Chopin live FDT: MPIDR core 0 is 0. */
+	dt_prop_u32(&w, "cpu-id", 0);
+	dt_prop_u64(&w, "timebase-frequency", cntfrq);
+	dt_end(&w);
+	dt_end(&w);
+	dt_begin(&w, "arm-io");
+	dt_prop_str(&w, "device_type", "chopin");
+	uint64_t ranges[3] = { 0, 0x0c000000, 0x14000000 };
+	dt_prop(&w, "ranges", ranges, sizeof(ranges));
+	dt_prop_u32(&w, "#address-cells", 2);
+	dt_prop_u32(&w, "#size-cells", 2);
+	dt_begin(&w, "gic");
+	dt_prop_str(&w, "device_type", "interrupt-controller");
+	dt_prop_str(&w, "compatible", "arm,gic-v3");
+	/* Chopin live FDT: GICD at 0x0c000000/0x40000, GICR at 0x0c040000/0x200000. */
+	uint64_t gic_reg[4] = { 0, 0x40000, 0x40000, 0x200000 };
+	dt_prop(&w, "reg", gic_reg, sizeof(gic_reg));
+	dt_end(&w);
+	dt_end(&w);
+	dt_end(&w);
+	(void)sys_pa; (void)sys_size;
+	return (uint32_t)(w.cur - w.base);
+#else
 	struct dt_writer w = { .base = (uint8_t *)dt_pa, .cur = (uint8_t *)dt_pa, .depth = 0 };
 	uint64_t cntfrq = dbg_freq();
 	uint8_t seed[64];
@@ -823,6 +1026,12 @@ static uint32_t build_device_tree(uint64_t dt_pa, uint64_t rd_pa, uint64_t rd_si
 	}
 
 	dt_begin(&w, "device-tree");
+#ifdef CHOPIN_SMOKE
+	dt_prop_str(&w, "manufacturer", "Xiaomi");
+	dt_prop_str(&w, "model", "POCO X3 GT (HakiOS smoke)");
+	dt_prop_str(&w, "compatible", "chopin,mt6891");
+	dt_prop_str(&w, "device_type", "chopin");
+#else
 	dt_identity(&w, identity_root, sizeof(identity_root) / sizeof(identity_root[0]), identity_root_data);
 	dt_prop_str(&w, "platform-name", "t8015");
 	dt_prop_padded(&w, "serial-number", XNU_SERIAL, 32);
@@ -830,23 +1039,34 @@ static uint32_t build_device_tree(uint64_t dt_pa, uint64_t rd_pa, uint64_t rd_si
 	dt_prop_padded(&w, "model-number", "MQAC2", 32);
 	dt_prop_padded(&w, "region-info", "LL/A", 32);
 	dt_prop_padded(&w, "regulatory-model-number", "A1865", 32);
+#endif
 	dt_prop_u32(&w, "#address-cells", 2);
 	dt_prop_u32(&w, "#size-cells", 2);
 
 	dt_begin(&w, "chosen");
+	#ifdef CHOPIN_SMOKE
+	dt_prop_str(&w, "darwin-board", "chopin");
+	#else
 	dt_prop_str(&w, "darwin-board", "x6826b");
+	#endif
 	dt_prop(&w, "random-seed", seed, sizeof(seed));
 	dt_prop_u64(&w, "dram-base", XNU_PHYS_BASE);
 	dt_prop_u64(&w, "dram-size", XNU_MEM_SIZE);
 	dt_prop_u32(&w, "debug-enabled", 1);
+	#ifndef CHOPIN_SMOKE
 	dt_prop_u32(&w, "display-scale", 2);
 	dt_prop_u32(&w, "display-rotation", 0);
+	#endif
 	dt_prop_str(&w, "psci-method", "smc");
 	static const uint8_t wifi_address[6] = { 0x02, 0x52, 0x44, 0x57, 0x00, 0x01 };
 	static const uint8_t bluetooth_address[6] = { 0x02, 0x52, 0x44, 0x57, 0x00, 0x02 };
 	static const uint8_t manifest_hash[48] = { 0x72, 0x65, 0x64, 0x77, 0x6f, 0x6f, 0x64 };
 	static const uint8_t no_behavior[16];
-	dt_prop_u64(&w, "unique-chip-id", 0x000052445730001ULL);
+#ifndef CHOPIN_SMOKE
+	/* Supply a local target ID at build time; never commit a device-unique value. */
+	#ifdef XNU_UNIQUE_CHIP_ID
+	dt_prop_u64(&w, "unique-chip-id", XNU_UNIQUE_CHIP_ID);
+	#endif
 	dt_prop_u32(&w, "chip-id", 0x8015);
 	dt_prop_u32(&w, "board-id", 0x06);
 	dt_prop(&w, "mac-address-wifi0", wifi_address, sizeof(wifi_address));
@@ -861,12 +1081,17 @@ static uint32_t build_device_tree(uint64_t dt_pa, uint64_t rd_pa, uint64_t rd_si
 	dt_prop_u32(&w, "secure-boot", 1);
 	dt_prop_u32(&w, "production-cert", 1);
 	dt_prop_u32(&w, "development-cert", 0);
+#endif
+#ifndef CHOPIN_SMOKE
 	dt_prop_u32(&w, "embedded-panic-log-size", PANIC_LOG_SIZE);
+#endif
+#ifndef CHOPIN_SMOKE
 	build_nvram_image(nvram_image);
 	dt_prop_u32(&w, "nvram-bank-size", NVRAM_BANK_SIZE);
 	dt_prop_u32(&w, "nvram-bank-count", 1);
 	dt_prop_u32(&w, "nvram-current-bank", 0);
 	dt_prop(&w, "nvram-proxy-data", nvram_image, sizeof(nvram_image));
+#endif
 	/*
 	 * "RAMDisk" becomes /dev/md0, which is the root; "RAMDisk1" becomes /dev/md1. With the big
 	 * system image present it is the root, and the payload's small one is the second disk --
@@ -893,20 +1118,24 @@ static uint32_t build_device_tree(uint64_t dt_pa, uint64_t rd_pa, uint64_t rd_si
 	dt_end(&w);
 
 	dt_begin(&w, "product");
+#ifndef CHOPIN_SMOKE
 	dt_identity(&w, identity_product, sizeof(identity_product) / sizeof(identity_product[0]), identity_product_data);
 	dt_begin(&w, "haptics");
 	dt_identity(&w, identity_haptics, sizeof(identity_haptics) / sizeof(identity_haptics[0]), identity_haptics_data);
 	dt_end(&w);
+#endif
 	dt_end(&w);
 
 	dt_begin(&w, "options");
 	dt_end(&w);
 
+#ifndef CHOPIN_SMOKE
 	uint64_t pram_reg[2] = { PANIC_LOG_BASE, PANIC_LOG_SIZE };
 	memset((void *)PANIC_LOG_BASE, 0, PANIC_LOG_SIZE);
 	dt_begin(&w, "pram");
 	dt_prop(&w, "reg", pram_reg, sizeof(pram_reg));
 	dt_end(&w);
+#endif
 
 	dt_begin(&w, "cpus");
 	for (int i = 0; i < XNU_CORES; i++) {
@@ -919,6 +1148,7 @@ static uint32_t build_device_tree(uint64_t dt_pa, uint64_t rd_pa, uint64_t rd_si
 		dt_prop_u32(&w, "reg", (uint32_t)(core << 8));
 		dt_prop_u32(&w, "cpu-id", (uint32_t)i);
 		dt_prop_u64(&w, "timebase-frequency", cntfrq);
+	#ifndef CHOPIN_SMOKE
 		dt_prop_u64(&w, "fixed-frequency", cntfrq);
 		dt_prop_u64(&w, "clock-frequency", 1800000000ULL);
 		dt_prop_u64(&w, "bus-frequency", 100000000ULL);
@@ -927,12 +1157,17 @@ static uint32_t build_device_tree(uint64_t dt_pa, uint64_t rd_pa, uint64_t rd_si
 		if (core < 6) { /* cores 0-5 are the Cortex-A55s, 6 and 7 the A75s */
 			dt_prop_u32(&w, "small-core", 1);
 		}
+	#endif
 		dt_end(&w);
 	}
 	dt_end(&w);
 
 	dt_begin(&w, "arm-io");
+	#ifdef CHOPIN_SMOKE
+	dt_prop_str(&w, "device_type", "chopin");
+	#else
 	dt_prop_str(&w, "device_type", "x6826b");
+	#endif
 	uint64_t ranges[3] = { 0, 0x0c000000, 0x14000000 };
 	dt_prop(&w, "ranges", ranges, sizeof(ranges));
 	dt_prop_u32(&w, "#address-cells", 2);
@@ -941,11 +1176,16 @@ static uint32_t build_device_tree(uint64_t dt_pa, uint64_t rd_pa, uint64_t rd_si
 	dt_begin(&w, "gic");
 	dt_prop_str(&w, "device_type", "interrupt-controller");
 	dt_prop_str(&w, "compatible", "arm,gic-v3");
+	#ifdef CHOPIN_SMOKE
+	uint64_t gic_reg[4] = { 0, 0x10000, 0x40000, 0x200000 };
+	#else
 	uint64_t gic_reg[4] = { 0x0c000000 - 0x0c000000, 0x10000, 0x0c040000 - 0x0c000000, 0x100000 };
+	#endif
 	dt_prop(&w, "reg", gic_reg, sizeof(gic_reg));
 	dt_end(&w);
 
 	/* The console the kernel is told about; its driver is patched in run_xnu(). */
+#ifndef CHOPIN_SMOKE
 	dt_begin(&w, "uart0");
 	dt_prop_str(&w, "device_type", "uart");
 	dt_prop_str(&w, "compatible", "mediatek,mt6577-uart");
@@ -953,10 +1193,12 @@ static uint32_t build_device_tree(uint64_t dt_pa, uint64_t rd_pa, uint64_t rd_si
 	dt_prop(&w, "reg", uart_reg, sizeof(uart_reg));
 	dt_prop_u32(&w, "boot-console", 1);
 	dt_end(&w);
+#endif
 
 	dt_end(&w);
 	dt_end(&w);
 	return (uint32_t)(w.cur - w.base);
+#endif
 }
 
 /* ---- leaving: Android, or a reset ---- */
@@ -975,9 +1217,11 @@ static void __attribute__((noreturn)) chain_android(void)
 {
 	const volatile uint64_t *hdr = (const volatile uint64_t *)_start;
 	const volatile uint32_t *img = (const volatile uint32_t *)((uint64_t)_start + CHAIN_OFFSET);
-	uint64_t image_size = (hdr[5] + 7) & ~7ULL; /* res2 */
+	uint64_t image_size = (hdr[5] + 7) & ~7ULL; /* res3: custom loader's Android Image byte length */
 
+	#ifndef CHOPIN_SMOKE
 	marker_set(0);
+	#endif
 	if (image_size == 0 || img[14] != 0x644d5241u) { /* "ARM\x64" */
 		out("no Android kernel in this image: reset\n");
 		dbg_delay_ms(3000);
@@ -993,6 +1237,7 @@ static void __attribute__((noreturn)) chain_android(void)
 	for (uint64_t i = 0; i < (uint64_t)(chain_stub_end - chain_stub) / 4; i++) {
 		dst[i] = src[i];
 	}
+	dcache_clean_range(CHAIN_STUB_PA, (uint64_t)(chain_stub_end - chain_stub));
 	__asm__ volatile("dsb sy; ic iallu; dsb sy; isb" ::: "memory");
 	void (*stub)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) = (void *)CHAIN_STUB_PA;
 	stub(lk_dtb, KERNEL_PA, (uint64_t)img, image_size, KERNEL_PA);
@@ -1001,6 +1246,20 @@ static void __attribute__((noreturn)) chain_android(void)
 
 void loader_fault(uint64_t vec, uint64_t esr, uint64_t elr, uint64_t far)
 {
+#ifdef CHOPIN_SMOKE
+	fbc.fg = 0xffff4040u;
+	out("\n*** CHOPIN LOADER EXCEPTION ***\nvector ");
+	out_hex(vec);
+	out(" ESR ");
+	out_hex(esr);
+	out(" ELR ");
+	out_hex(elr);
+	out(" FAR ");
+	out_hex(far);
+	out("\n");
+	chopin_diag_hold();
+	chain_android();
+#else
 	fbc.fg = 0xffff4040u;
 	out("\n*** loader fault: vector ");
 	out_hex(vec);
@@ -1013,6 +1272,7 @@ void loader_fault(uint64_t vec, uint64_t esr, uint64_t elr, uint64_t far)
 	out("\n");
 	dbg_delay_ms(5000);
 	chain_android();
+#endif
 }
 
 /* ---- XNU's log into ramoops ---- */
@@ -1436,6 +1696,21 @@ static void read_screen(void)
  */
 void xnu_returned(uint64_t log_pa, uint64_t len, uint64_t reason, uint64_t code, uint64_t elr, uint64_t far)
 {
+#ifdef CHOPIN_SMOKE
+	/* Display exception details only; do not write the unverified pstore/pmsg format. */
+	(void)log_pa; (void)len;
+	out("\n*** XNU RETURNED TO LOADER ***\nreason ");
+	out_dec(reason);
+	out(" ESR/code ");
+	out_hex(code);
+	out(" ELR ");
+	out_hex(elr);
+	out(" FAR ");
+	out_hex(far);
+	out("\n");
+	chopin_diag_hold();
+	chain_android();
+#else
 	struct span sp = { (const volatile char *)log_pa, len };
 
 	wdt_disable();
@@ -1489,6 +1764,7 @@ void xnu_returned(uint64_t log_pa, uint64_t len, uint64_t reason, uint64_t code,
 	show_log_tail(40);
 	dbg_delay_ms(20000);
 	reset_board();
+#endif
 }
 
 /*
@@ -1548,7 +1824,7 @@ static void rescue_log(void)
 	struct xnu_syms s;
 
 	out("\n=== mtkloader: XNU ran until the watchdog reset ===\n");
-	if (!parse_payload(&pi)) {
+	if (!parse_payload(&pi) || !valid_xnu_macho(&pi)) {
 		out("no XNU payload\n");
 		return;
 	}
@@ -2122,14 +2398,323 @@ static void big_cores_clock(void)
 	out(" MHz at the same 800 mV\n");
 }
 
+#ifdef CHOPIN_TARGET
+/*
+ * Check the selected XNU window against the actual LK FDT before touching it. Linux's later
+ * /proc/iomem map is not evidence of memory ownership at this handoff. This deliberately checks
+ * fixed memory/reg reservations only; size-only reserved-memory nodes have no physical address
+ * until an OS allocates them and must be handled by the XNU tree policy separately.
+ */
+#define CHOPIN_FDT_MAGIC        0xd00dfeedu
+#define CHOPIN_FDT_BEGIN_NODE   1u
+#define CHOPIN_FDT_END_NODE     2u
+#define CHOPIN_FDT_PROP         3u
+#define CHOPIN_FDT_NOP          4u
+#define CHOPIN_FDT_END          9u
+#define CHOPIN_FDT_MAX_DEPTH    32
+#define CHOPIN_FDT_MAX_TOTAL    (4u * 1024u * 1024u)
+
+struct fdt_walk_node {
+	uint32_t address_cells, size_cells;
+	const uint8_t *reg;
+	uint32_t reg_size;
+	const uint8_t *mblock_info;
+	uint32_t mblock_info_size;
+	uint8_t memory, reserved_root, reserved_child;
+};
+
+static uint32_t fdt_be32(const uint8_t *p)
+{
+	return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+}
+
+/* MediaTek LK copies its native little-endian mblock_info_t into this FDT property. */
+static uint32_t fdt_le32(const uint8_t *p)
+{
+	return ((uint32_t)p[3] << 24) | ((uint32_t)p[2] << 16) | ((uint32_t)p[1] << 8) | p[0];
+}
+
+static uint64_t fdt_le64(const uint8_t *p)
+{
+	return (uint64_t)fdt_le32(p) | ((uint64_t)fdt_le32(p + 4) << 32);
+}
+
+static int chopin_mblock_contains_xnu(const uint8_t *info, uint32_t info_size,
+	uint32_t *index, uint32_t *rank, uint64_t *block_start, uint64_t *block_end)
+{
+	uint32_t count;
+
+	/* Captured LK ABI: count + reserved word, then 24-byte entries (start, size, rank, flags). */
+	if (info == NULL || info_size < 8 || fdt_le32(info + 4) != 0) {
+		return 0;
+	}
+	count = fdt_le32(info);
+	if (count == 0 || count > 512 || count > (info_size - 8) / 24) {
+		return 0;
+	}
+	for (uint32_t i = 0; i < count; i++) {
+		const uint8_t *entry = info + 8 + i * 24;
+		uint64_t start = fdt_le64(entry);
+		uint64_t size = fdt_le64(entry + 8);
+		uint64_t end;
+
+		if (size == 0 || start > UINT64_MAX - size) {
+			return 0;
+		}
+		end = start + size;
+		if (start <= XNU_PHYS_BASE && end >= XNU_PHYS_BASE + XNU_MEM_SIZE) {
+			*index = i;
+			*rank = fdt_le32(entry + 16);
+			*block_start = start;
+			*block_end = end;
+			return 1;
+		}
+	}
+	return 0;
+}
+
+static int fdt_name_is(const uint8_t *p, uint32_t n, const char *s)
+{
+	uint32_t i = 0;
+
+	while (i < n && s[i] != 0 && p[i] == (uint8_t)s[i]) {
+		i++;
+	}
+	return i == n && s[i] == 0;
+}
+
+static int fdt_prop_name_is(const uint8_t *strings, uint32_t strings_size, uint32_t off, const char *s)
+{
+	uint32_t i = 0;
+
+	if (off >= strings_size) {
+		return 0;
+	}
+	while (off + i < strings_size && s[i] != 0 && strings[off + i] == (uint8_t)s[i]) {
+		i++;
+	}
+	return off + i < strings_size && strings[off + i] == 0 && s[i] == 0;
+}
+
+static int fdt_prop_name_valid(const uint8_t *strings, uint32_t strings_size, uint32_t off)
+{
+	if (off >= strings_size) {
+		return 0;
+	}
+	while (off < strings_size) {
+		if (strings[off++] == 0) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
+static int fdt_cells_u64(const uint8_t *p, uint32_t cells, uint64_t *value)
+{
+	if (cells == 1) {
+		*value = fdt_be32(p);
+		return 1;
+	}
+	if (cells == 2) {
+		*value = ((uint64_t)fdt_be32(p) << 32) | fdt_be32(p + 4);
+		return 1;
+	}
+	return 0;
+}
+
+static int chopin_reg_ranges_safe(const uint8_t *reg, uint32_t reg_size, uint32_t address_cells,
+	uint32_t size_cells, int is_ram, uint64_t *ram_start, uint64_t *ram_end)
+{
+	uint32_t tuple_cells = address_cells + size_cells;
+	uint32_t tuple_bytes;
+
+	if (address_cells == 0 || address_cells > 2 || size_cells == 0 || size_cells > 2 ||
+	    tuple_cells > UINT32_MAX / 4) {
+		return 0;
+	}
+	tuple_bytes = tuple_cells * 4;
+	if (reg_size == 0 || (reg_size % tuple_bytes) != 0) {
+		return 0;
+	}
+	for (uint32_t off = 0; off < reg_size; off += tuple_bytes) {
+		uint64_t start, size, end;
+
+		if (!fdt_cells_u64(reg + off, address_cells, &start) ||
+		    !fdt_cells_u64(reg + off + address_cells * 4, size_cells, &size) || size == 0 ||
+		    start > UINT64_MAX - size) {
+			return 0;
+		}
+		end = start + size;
+		if (is_ram) {
+			if (start <= XNU_PHYS_BASE && end >= XNU_PHYS_BASE + XNU_MEM_SIZE) {
+				*ram_start = start;
+				*ram_end = end;
+			}
+		} else if (start < XNU_PHYS_BASE + XNU_MEM_SIZE && XNU_PHYS_BASE < end) {
+			out("FDT fixed reservation overlaps XNU window: ");
+			out_hex(start);
+			out("-");
+			out_hex(end);
+			out("\n");
+			return 0;
+		}
+	}
+	return 1;
+}
+
+static int chopin_validate_memory_window(uint64_t fdt_pa)
+{
+	const uint8_t *fdt = (const uint8_t *)(uintptr_t)fdt_pa;
+	uint32_t total, struct_off, strings_off, struct_size, strings_size, version, last_compatible, off;
+	struct fdt_walk_node stack[CHOPIN_FDT_MAX_DEPTH];
+	int depth = -1, found_ram = 0, found_mblock = 0, bad = 0, saw_end = 0;
+	uint64_t ram_start = 0, ram_end = 0, mblock_start = 0, mblock_end = 0;
+	uint32_t mblock_index = 0, mblock_rank = 0;
+
+	if (fdt_pa == 0 || (fdt_pa & 3) != 0 || fdt_be32(fdt) != CHOPIN_FDT_MAGIC) {
+		return 0;
+	}
+	total = fdt_be32(fdt + 4);
+	struct_off = fdt_be32(fdt + 8);
+	strings_off = fdt_be32(fdt + 12);
+	version = fdt_be32(fdt + 20);
+	last_compatible = fdt_be32(fdt + 24);
+	strings_size = fdt_be32(fdt + 32);
+	struct_size = fdt_be32(fdt + 36);
+	if (total < 40 || total > CHOPIN_FDT_MAX_TOTAL || version < 17 || last_compatible > 17 ||
+	    struct_off > total || strings_off > total ||
+	    struct_size > total - struct_off || strings_size > total - strings_off) {
+		return 0;
+	}
+	off = struct_off;
+	while (off <= struct_off + struct_size && struct_off + struct_size - off >= 4) {
+		uint32_t token = fdt_be32(fdt + off);
+		off += 4;
+		if (token == CHOPIN_FDT_BEGIN_NODE) {
+			uint32_t start = off;
+			while (off < struct_off + struct_size && fdt[off] != 0) {
+				off++;
+			}
+			if (off == struct_off + struct_size || depth + 1 >= CHOPIN_FDT_MAX_DEPTH) {
+				return 0;
+			}
+			uint32_t name_size = off - start;
+			off = (off + 4) & ~3u;
+			if (off > struct_off + struct_size) {
+				return 0;
+			}
+			depth++;
+			stack[depth] = (struct fdt_walk_node){
+				.address_cells = depth == 0 ? 2u : stack[depth - 1].address_cells,
+				.size_cells = depth == 0 ? 1u : stack[depth - 1].size_cells,
+				.reserved_root = (uint8_t)(depth == 1 && fdt_name_is(fdt + start, name_size, "reserved-memory")),
+				.reserved_child = (uint8_t)(depth == 2 && stack[depth - 1].reserved_root),
+			};
+		} else if (token == CHOPIN_FDT_END_NODE) {
+			if (depth < 0) {
+				return 0;
+			}
+			struct fdt_walk_node *node = &stack[depth];
+			if (node->memory && depth == 1 && node->reg != NULL) {
+				if (!chopin_reg_ranges_safe(node->reg, node->reg_size, stack[depth - 1].address_cells,
+				    stack[depth - 1].size_cells, 1, &ram_start, &ram_end)) {
+					bad = 1;
+				}
+				if (ram_start <= XNU_PHYS_BASE && ram_end >= XNU_PHYS_BASE + XNU_MEM_SIZE) {
+					found_ram = 1;
+				}
+				if (!chopin_mblock_contains_xnu(node->mblock_info, node->mblock_info_size,
+				    &mblock_index, &mblock_rank, &mblock_start, &mblock_end)) {
+					out("FDT mblock_info does not contain the configured XNU window\n");
+					bad = 1;
+				} else {
+					found_mblock = 1;
+				}
+			} else if (node->reserved_child && node->reg != NULL) {
+				if (!chopin_reg_ranges_safe(node->reg, node->reg_size, stack[depth - 1].address_cells,
+				    stack[depth - 1].size_cells, 0, &ram_start, &ram_end)) {
+					bad = 1;
+				}
+			}
+			depth--;
+		} else if (token == CHOPIN_FDT_PROP) {
+			uint32_t len, nameoff;
+			const uint8_t *data;
+
+			if (depth < 0 || struct_off + struct_size - off < 8) {
+				return 0;
+			}
+			len = fdt_be32(fdt + off);
+			nameoff = fdt_be32(fdt + off + 4);
+			off += 8;
+			if (len > struct_off + struct_size - off || !fdt_prop_name_valid(fdt + strings_off, strings_size, nameoff)) {
+				return 0;
+			}
+			data = fdt + off;
+			if (fdt_prop_name_is(fdt + strings_off, strings_size, nameoff, "#address-cells") && len == 4) {
+				stack[depth].address_cells = fdt_be32(data);
+			} else if (fdt_prop_name_is(fdt + strings_off, strings_size, nameoff, "#size-cells") && len == 4) {
+				stack[depth].size_cells = fdt_be32(data);
+			} else if (fdt_prop_name_is(fdt + strings_off, strings_size, nameoff, "device_type") &&
+			    len == 7 && data[0] == 'm' && data[1] == 'e' && data[2] == 'm' && data[3] == 'o' &&
+			    data[4] == 'r' && data[5] == 'y' && data[6] == 0) {
+				stack[depth].memory = 1;
+			} else if (fdt_prop_name_is(fdt + strings_off, strings_size, nameoff, "reg")) {
+				stack[depth].reg = data;
+				stack[depth].reg_size = len;
+			} else if (fdt_prop_name_is(fdt + strings_off, strings_size, nameoff, "mblock_info")) {
+				stack[depth].mblock_info = data;
+				stack[depth].mblock_info_size = len;
+			}
+			off = (off + len + 3) & ~3u;
+		} else if (token == CHOPIN_FDT_NOP) {
+			continue;
+		} else if (token == CHOPIN_FDT_END) {
+			if (depth != -1) {
+				return 0;
+			}
+			saw_end = 1;
+			break;
+		} else {
+			return 0;
+		}
+	}
+	if (bad || !found_ram || !found_mblock || !saw_end) {
+		return 0;
+	}
+	out("FDT memory window validated in RAM ");
+	out_hex(ram_start);
+	out("-");
+	out_hex(ram_end);
+	out("; LK mblock ");
+	out_dec(mblock_index + 1);
+	out(" rank ");
+	out_dec(mblock_rank);
+	out(" ");
+	out_hex(mblock_start);
+	out("-");
+	out_hex(mblock_end);
+	out("; fixed reservations clear\n");
+	return 1;
+}
+#endif
+
 static void __attribute__((noreturn)) run_xnu(void)
 {
 	struct payload_info pi;
 	struct xnu_syms s;
 
+#ifdef CHOPIN_TARGET
+	if (!chopin_validate_memory_window(lk_dtb)) {
+		out("ERROR: live LK FDT does not prove the configured XNU window safe\n");
+		chopin_diag_hold();
+		chain_android();
+	}
+#endif
+
 	if (!parse_payload(&pi)) {
 		out("ERROR: no XNU payload in this image\n");
-		dbg_delay_ms(5000);
+		chopin_diag_hold();
 		chain_android();
 	}
 	out("XNU kernel ");
@@ -2153,6 +2738,7 @@ static void __attribute__((noreturn)) run_xnu(void)
 			uint64_t dst_pa = kva_to_pa(sg->vmaddr);
 			memset((void *)dst_pa, 0, sg->vmsize);
 			memcpy((void *)dst_pa, pi.kernel + sg->fileoff, sg->filesize);
+			dcache_clean_range(dst_pa, sg->vmsize);
 		} else if (lc->cmd == LC_UNIXTHREAD) {
 			entry_va = ((const uint64_t *)((const uint8_t *)lc + 16))[32];
 		}
@@ -2166,7 +2752,16 @@ static void __attribute__((noreturn)) run_xnu(void)
 	find_syms(pi.kernel, &s);
 	xsyms = s;
 	xkernel = pi.kernel;
+	#ifdef CHOPIN_SMOKE
+	/* Fail closed if the XNU image lacks the return hook required for chainback. */
+	if (!s.stub_slot) {
+		out("ERROR: XNU return hook not found\n");
+		chopin_diag_hold();
+		chain_android();
+	}
+	#endif
 
+	#ifndef CHOPIN_SMOKE
 	/* XNU's console colors (32 bpp column) opaque. */
 	if (s.vc_colors) {
 		volatile uint32_t *c = (volatile uint32_t *)kva_to_pa(s.vc_colors);
@@ -2259,6 +2854,7 @@ static void __attribute__((noreturn)) run_xnu(void)
 		out(done ? "gic_v3_irq_cpu_init: every core clears EOImode\n" :
 		    "gic_v3_irq_cpu_init: the BPR1 write is not where it was -- EOImode stays set\n");
 	}
+	#endif /* !CHOPIN_SMOKE: no console or GIC patches without Chopin evidence */
 
 	/* Have XNU come back here on a panic or an early exception. */
 	if (s.stub_slot) {
@@ -2279,9 +2875,15 @@ static void __attribute__((noreturn)) run_xnu(void)
 	if (rd_size) {
 		memset((void *)rd_pa, 0, rd_size);
 		memcpy((void *)rd_pa, pi.ramdisk, pi.ramdisk_size);
+		dcache_clean_range(rd_pa, rd_size);
 	}
 	/* and the big one off the flash, if it is there (with XNU_ROOT_EMMC the kernel reads it itself) */
-	uint64_t sys_size = XNU_ROOT_EMMC ? 0 : load_system_image();
+#ifdef CHOPIN_SMOKE
+	/* The first Chopin proof uses only a small ramdisk; never touch UFS here. */
+	uint64_t sys_size = 0;
+#else
+	uint64_t sys_size = XNU_ROOT_EMMC ? 0 : load_system_image(&emmc_storage);
+#endif
 	uint64_t sys_pa = sys_size ? SYSTEM_PA : 0;
 	uint64_t sys_span = (sys_size + PAGE_SIZE_MAX - 1) & ~(PAGE_SIZE_MAX - 1);
 
@@ -2301,13 +2903,16 @@ static void __attribute__((noreturn)) run_xnu(void)
 	ba->topOfKernelData = top;
 	ba->deviceTreeP = dt_pa - XNU_SLIDE;
 	ba->deviceTreeLength = dt_len;
+#ifndef CHOPIN_SMOKE
 	ba->video.v_baseAddr = fb_base;
 	ba->video.v_display = XNU_VERBOSE ? 0 : 1; /* 0: the kernel's text console, 1: for iOS to draw */
 	ba->video.v_rowBytes = fb_pitch;
 	ba->video.v_width = PANEL_W;
 	ba->video.v_height = PANEL_H;
 	ba->video.v_depth = 32;
+#endif
 	memcpy(ba->commandLine, XNU_BOOT_ARGS, sizeof(XNU_BOOT_ARGS));
+	dcache_clean_range(dt_pa, top - dt_pa);
 
 	out("md0 ");
 	out_hex(sys_size ? sys_pa : rd_pa);
@@ -2325,8 +2930,11 @@ static void __attribute__((noreturn)) run_xnu(void)
 	out("+");
 	out_hex(XNU_MEM_SIZE);
 	out("\n");
+#ifndef CHOPIN_SMOKE
 	display_alpha_off();
+#endif
 
+#ifndef CHOPIN_SMOKE
 	if (XNU_WDT_SECONDS) {
 		uint32_t t = XNU_WDT_SECONDS > 31 ? 31 : XNU_WDT_SECONDS;
 		marker_set(MARK_RUNNING);
@@ -2339,6 +2947,7 @@ static void __attribute__((noreturn)) run_xnu(void)
 	} else {
 		marker_set(0);
 	}
+#endif
 	/* The timers XNU will use: a virtual counter offset by EL2 (MediaTek's GenieZone) would
 	 * leave its deadlines forever in the future, and the kernel idle with nothing to wake it. */
 	{
@@ -2374,6 +2983,7 @@ static void __attribute__((noreturn)) run_xnu(void)
 	}
 
 	/* must happen on the core the kernel runs on, and before it sets its GIC up */
+#ifndef CHOPIN_SMOKE
 	gic_fix_eoimode();
 #if TIMER_PROBE
 	timer_probe();
@@ -2387,17 +2997,34 @@ static void __attribute__((noreturn)) run_xnu(void)
 	 */
 	touch_bring_up();
 	big_cores_clock();
+#endif
 	/*
 	 * Nothing of ours is left on the panel: iOS paints only what it draws, and where it does not
 	 * reach, what LK wrote there stays -- its "Orange State: your device has been unlocked"
 	 * showed through the home screen.
 	 */
+#ifndef CHOPIN_SMOKE
 	fb_rect(0, 0, PANEL_W, PANEL_H, 0xff000000u);
 	for (uint64_t at = fb_base; at < fb_base + (uint64_t)PANEL_H * fb_pitch; at += 64) {
 		__asm__ volatile("dc cvac, %0" : : "r"(at));
 	}
 	__asm__ volatile("dsb sy");
+#endif
 	out("Jumping to XNU...\n");
+	#ifdef CHOPIN_SMOKE
+	{
+		uint64_t el;
+		__asm__ volatile("mrs %0, CurrentEL" : "=r"(el));
+		out("HANDOFF: CurrentEL=");
+		out_hex(el);
+		out(" target entry=");
+		out_hex(kva_to_pa(entry_va));
+		out(" boot_args=");
+		out_hex(ba_pa);
+		out("\n");
+		chopin_diag_flush();
+	}
+	#endif
 	jump_to_kernel(kva_to_pa(entry_va), ba_pa);
 	__builtin_unreachable();
 }
@@ -3377,6 +4004,16 @@ static const char cam_probe_flag[] = "DARWIN-REDWOOD:CAM-PROBE";
 
 void mtkloader_main(uint64_t dtb)
 {
+#ifdef CHOPIN_SMOKE
+	/* No MT6768 UART, watchdog, pstore, pmsg, or storage path in Chopin smoke. */
+	chopin_diag_init();
+	out("HAKIOS CHOPIN DIAGNOSTIC LOGGER\nEntered mtkloader_main\nDTB=");
+	out_hex(dtb);
+	out("\n");
+	chopin_diag_flush();
+	lk_dtb = dtb;
+	run_xnu();
+#else
 	uint32_t mark = marker_get();
 
 	wdt_disable();
@@ -3450,4 +4087,5 @@ void mtkloader_main(uint64_t dtb)
 	out("\n");
 	connsys_dt_report(dtb);         /* Wi-Fi step 1: what Android's tree says of CONNSYS (mtkconnsys.h) */
 	run_xnu();
+#endif
 }

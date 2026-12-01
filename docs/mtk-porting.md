@@ -18,6 +18,8 @@ the tree. Expect a step it does not know about.
 | The iOS side: `ios165/fetch.sh`, `userland/build.sh`, the injected libraries | The touch controller, the GPU's power sequence, the keys, the radios, the camera |
 | The log's road back through ramoops (`mtkloader/mtkdbg.h`) | The addresses of the ramoops zones and of LK's framebuffer |
 
+For the Chopin MT6891 UFS evidence and porting blockers, see [chopin-ufs-porting.md](chopin-ufs-porting.md).
+
 A phone with another SoC of the same family keeps most of the left column and all of the method. A phone that is not MediaTek keeps the kernel and
 the iOS side only: `mtkloader` assumes LK, MSDC, TOPRGU and OVL.
 

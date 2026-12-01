@@ -8,7 +8,9 @@ LK decompresses the kernel to 0x40080000 and enters it there. The new kernel is 
 program.bin, padded to CHAIN_OFFSET, then Android's own (uncompressed) Image. The program runs
 first and then moves the Image down to 0x40080000 and starts it (mtkloader/fbdiag.c). An optional
 payload (mtkloader's "XNUP") follows the Image, 16-aligned. The program's own arm64 header gets
-the Image's length in res2 (0x28), the payload's offset in res3 (0x30) and a covering image_size.
+the Image's length in its reserved qword at 0x28 (res3), the payload's offset in its reserved qword
+at 0x30 (res4), and a covering image_size. These qwords are private metadata for the custom loader;
+chainback restores and enters the original Image header.
 Everything else - header fields, cmdline, ramdisk, dtb - is copied from the Android image.
 """
 import gzip

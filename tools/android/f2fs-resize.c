@@ -13,7 +13,7 @@ typedef unsigned long u64;
 
 #define F2FS_IOC_RESIZE_FS 0x4008f510UL         /* _IOW(0xf5, 16, __u64) */
 #define AT_FDCWD (-100)
-#define O_RDONLY_DIRECTORY 040000               /* O_DIRECTORY | O_RDONLY on arm64 */
+#define O_DIRECTORY 00200000                    /* Linux arm64 asm-generic/fcntl.h; O_RDONLY is 0 */
 
 static long
 sys(long n, long a, long b, long c, long d)
@@ -78,7 +78,7 @@ main(int argc, char **argv)
 			blocks = blocks * 10 + (u64)(*p - '0');
 		}
 	}
-	fd = sys(56, AT_FDCWD, (long)argv[1], O_RDONLY_DIRECTORY, 0);   /* openat */
+	fd = sys(56, AT_FDCWD, (long)argv[1], O_DIRECTORY, 0);          /* openat */
 	if (fd < 0) {
 		say("f2fs-resize: cannot open ");
 		say(argv[1]);

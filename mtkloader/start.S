@@ -17,15 +17,15 @@
 .section .text.boot
 
 _start:
-    /* Linux ARM64 Image header (64 bytes); tools/chainboot.py fills image_size, res2, res3 */
+    /* Linux ARM64 Image header (64 bytes); chainboot.py fills image_size and two reserved words */
     b       primary_entry       /* code0 */
     .word   0                   /* code1 */
     .quad   0x80000             /* text_offset */
     .quad   0x02000000          /* image_size */
     .quad   0x0a                /* flags: little-endian, 4K pages, anywhere */
-    .quad   0                   /* res2: length of Android's Image (at CHAIN_OFFSET) */
-    .quad   0                   /* res3: offset of the XNU payload ("XNUP") from _start */
-    .quad   0                   /* res4 */
+    .quad   0                   /* res2: unused */
+    .quad   0                   /* res3: custom loader metadata: Android Image byte length */
+    .quad   0                   /* res4: custom loader metadata: XNUP offset from _start */
     .ascii  "ARM\x64"
     .word   0
 
@@ -43,9 +43,9 @@ primary_entry:
     b       20f
 10: msr     vbar_el1, x2
 20:
-    /* Stack just below the load address (0x40078000), BSS cleared */
+    /* Chopin layout: stack [0x40068000,0x40070000), below the chain stub. */
     adr     x0, _start
-    sub     x0, x0, #0x8000
+    sub     x0, x0, #0x10000
     mov     sp, x0
     ldr     x0, =__bss_start
     ldr     x1, =__bss_end
@@ -63,24 +63,54 @@ primary_entry:
 jump_to_kernel:
     msr     daifset, #0xf
     mov     x16, x0
-    mov     x0, x1
-    mrs     x2, CurrentEL
-    lsr     x2, x2, #2
-    cmp     x2, #2
+    mov     x17, x1
+    /* Make all loader writes visible before changing translation/cache state. */
+    bl      dcache_clean_all
+    mov     x0, x17             /* XNU boot_args in x0; reserved x1-x3 are zero */
+    mov     x1, xzr
+    mov     x2, xzr
+    mov     x3, xzr
+    mrs     x4, CurrentEL
+    lsr     x4, x4, #2
+    cmp     x4, #2
     b.ne    1f
-    mov     x2, #(1 << 31)      /* HCR_EL2.RW: EL1 is AArch64 */
-    msr     hcr_el2, x2
-    mov     x2, #0x3c5          /* EL1h, DAIF masked */
-    msr     spsr_el2, x2
+    mrs     x5, sctlr_el2
+    bic     x5, x5, #0x1
+    bic     x5, x5, #0x4
+    bic     x5, x5, #0x1000
+    msr     sctlr_el2, x5
+    dsb     sy
+    isb
+    tlbi    alle2
+    dsb     sy
+    isb
+    mov     x5, #(1 << 31)      /* HCR_EL2.RW: EL1 is AArch64, stage 2 off */
+    msr     hcr_el2, x5
+    isb
+    mov     x5, #0x3c5          /* EL1h, DAIF masked */
+    msr     spsr_el2, x5
     msr     elr_el2, x16
-    eret
-1:  mrs     x2, sctlr_el1
-    bic     x2, x2, #0x1
-    bic     x2, x2, #0x4
-    bic     x2, x2, #0x1000
-    msr     sctlr_el1, x2
+    mrs     x5, sctlr_el1
+    bic     x5, x5, #0x1
+    bic     x5, x5, #0x4
+    bic     x5, x5, #0x1000
+    msr     sctlr_el1, x5
+    dsb     sy
     isb
     ic      iallu
+    tlbi    vmalle1
+    dsb     sy
+    isb
+    eret
+1:  mrs     x5, sctlr_el1
+    bic     x5, x5, #0x1
+    bic     x5, x5, #0x4
+    bic     x5, x5, #0x1000
+    msr     sctlr_el1, x5
+    dsb     sy
+    isb
+    ic      iallu
+    tlbi    vmalle1
     dsb     sy
     isb
     br      x16
@@ -90,10 +120,23 @@ jump_to_kernel:
  * it as LK would have. C copies the stub out of the way first. Position independent.
  */
 chain_stub:
+    mov     x7, x1               /* retain destination start for D-cache clean */
+    add     x8, x1, x3           /* end of copied Android Image */
 1:  ldr     x6, [x2], #8
     str     x6, [x1], #8
     subs    x3, x3, #8
     b.hi    1b
+    /* Clean every D-cache line containing copied kernel bytes before chainback. */
+    mrs     x9, ctr_el0
+    ubfx    x9, x9, #16, #4      /* CTR_EL0.DminLine, in 32-bit words */
+    mov     x10, #4
+    lsl     x10, x10, x9         /* minimum D-cache line size, bytes */
+    sub     x11, x10, #1
+    bic     x7, x7, x11
+2:  dc      cvac, x7
+    add     x7, x7, x10
+    cmp     x7, x8
+    b.lo    2b
     dsb     sy
     ic      iallu
     dsb     sy
@@ -144,7 +187,8 @@ xnu_return_stub:
     mrs     x10, ttbr1_el1
     str     x10, [x9, #24]
     adr     x9, _start
-    sub     sp, x9, #0x8000
+    /* Keep the return stack below the relocated chain stub at 0x40078000. */
+    sub     sp, x9, #0x10000
     mov     x0, x19
     mov     x1, x20
     mov     x2, x21
@@ -244,11 +288,16 @@ mmu_on:
 
 /* dcache_clean_range(va, len): clean and invalidate to the point of coherency */
 dcache_clean_range:
-    add     x1, x0, x1
-    bic     x0, x0, #63
+    add     x2, x0, x1
+    mrs     x3, ctr_el0
+    ubfx    x3, x3, #16, #4
+    mov     x4, #4
+    lsl     x4, x4, x3         /* DminLine is encoded in four-byte words */
+    sub     x5, x4, #1
+    bic     x0, x0, x5
 1:  dc      civac, x0
-    add     x0, x0, #64
-    cmp     x0, x1
+    add     x0, x0, x4
+    cmp     x0, x2
     b.lo    1b
     dsb     sy
     ret
