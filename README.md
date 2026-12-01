@@ -36,6 +36,21 @@ flowchart LR
 
 Dashed arrows are intentional: they mark runtime transitions that have **not** been confirmed by captured diagnostic output.
 
+<details>
+<summary>🖼️ Open the supplied reference diagrams</summary>
+
+> **Reference only:** These images come from the inherited UEFI-oriented HakiOS material. They are not a verified Chopin boot chain or build pipeline. The first image's UEFI path is not the selected Chopin direction; this port is being developed around a MediaTek loader. Use the Chopin status and source files below as the device-specific record.
+
+### Boot-chain illustration
+
+![Reference boot-chain diagram from the inherited HakiOS material](docs/assets/hakios-upstream-boot-chain-reference.png)
+
+### Build-flow illustration
+
+![Reference build-flow diagram from the inherited HakiOS material](docs/assets/hakios-upstream-build-flow-reference.png)
+
+</details>
+
 ## 📱 Target device
 
 | Property | Chopin target |
