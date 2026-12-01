@@ -1,95 +1,180 @@
-# HakiOS on POCO X3 GT (Chopin)
+# 🔴 HakiOS on POCO X3 GT (Chopin)
 
-## What this project is trying to do
+![Status: experimental](https://img.shields.io/badge/STATUS-EXPERIMENTAL-E10600?style=for-the-badge)
+![Target: POCO X3 GT](https://img.shields.io/badge/TARGET-POCO_X3_GT-556B2F?style=for-the-badge)
+![Platform: MT6891 UFS](https://img.shields.io/badge/PLATFORM-MT6891_%7C_UFS-263238?style=for-the-badge)
+![Not ready to flash](https://img.shields.io/badge/FLASH-NOT_READY-B71C1C?style=for-the-badge)
 
-This project is an attempt to bring **HakiOS** to the **POCO X3 GT**. HakiOS is based on Apple's open-source Darwin **XNU kernel** and an iOS 16.5 user space. The goal for this device is to develop a Chopin-specific loader and hardware support so the phone can start a small HakiOS test system without permanently replacing Android. Whether the eventual handoff and recovery path is reliable remains unproven.
+> **The goal:** bring HakiOS—Apple's open-source Darwin XNU kernel and an iOS 16.5 user space—to the POCO X3 GT. This repository records the Chopin-specific loader, hardware research, experiments, and blockers so the next developer can continue from evidence instead of guessing.
+>
+> **Current result:** a Chopin loader prototype and temporary diagnostic boot image exist, but a stable HakiOS boot has **not** been demonstrated. This is research code, **not an installable ROM** and **not ready for a persistent flash**.
 
-This is **porting research**, not an installable ROM. The current work has produced a Chopin-specific loader prototype and temporary diagnostic boot images, but it has **not** demonstrated a stable HakiOS boot. The project is not ready for a persistent flash, daily use, or claims that the POCO X3 GT port works.
+## 🧭 Quick navigation
 
-## Target device
+- [🎯 Goal and boot concept](#-goal-and-boot-concept)
+- [📱 Target device](#-target-device)
+- [📊 Current status](#-current-status)
+- [🧪 What was built and checked](#-what-was-built-and-checked)
+- [🚧 What is still unknown](#-what-is-still-unknown)
+- [🗺️ Memory layout under review](#memory-layout-under-review)
+- [🧰 Start here as a contributor](#-start-here-as-a-contributor)
+- [📚 Why Infinix appears in this repository](#-why-infinix-appears-in-this-repository)
 
-| Item | Chopin target |
+## 🎯 Goal and boot concept
+
+The aim is to start a small HakiOS test system on **Chopin** through a device-specific loader, while avoiding a permanent replacement of Android during early development. The intended route is still under investigation; the live attempts have not yet proven which handoff stage fails.
+
+```mermaid
+flowchart LR
+    A[HyperOS stock boot image] --> B[Temporary fastboot boot]
+    B --> C[Stock LK bootloader]
+    C -. handoff not confirmed .-> D[Chopin loader]
+    D -. XNU path not confirmed .-> E[XNU + APFS smoke payload]
+    D -. chainback not confirmed .-> F[Stock Android kernel]
+    E --> G[Diagnostic screen logger]
+```
+
+Dashed arrows are intentional: they mark runtime transitions that have **not** been confirmed by captured diagnostic output.
+
+## 📱 Target device
+
+| Property | Chopin target |
 |---|---|
 | Phone | POCO X3 GT |
-| Device codename | `chopin` |
+| Codename | `chopin` |
 | SoC | MediaTek MT6891 |
 | Storage | UFS |
-| Tested Android base | Android 15, HyperOS 2.0.205.0 |
-| Linux kernel reported by Android | `4.19.357-Frx-V1` |
+| Android base observed | Android 15 / HyperOS 2.0.205.0 |
+| Android kernel observed | `4.19.357-Frx-V1` |
 
-These are Chopin observations. Values from another phone must not be substituted for them. In particular, the older Infinix Hot 20 (X6826B / MT6768) material in the inherited project is background and reference material, not a source for Chopin addresses, memory maps, partition geometry, or hardware settings.
+All device values in the Chopin notes must come from Chopin evidence. Do not copy another phone's addresses, partition layout, clocks, or initialization values.
 
-## Current result at a glance
+## 📊 Current status
 
-- Chopin-specific boot-image packaging and a minimal smoke-loader path have been built and checked offline.
-- The packaged candidate preserves the stock Android kernel, ramdisk, recovery DTBO, and DTB byte-for-byte in the checks described in the report. It also has a locally verified, **unsigned** AVB hash footer.
-- A screen-only diagnostic logger was added to help identify how far a temporary boot gets. Its text was not captured during the attempts, so it has not yet identified the failure stage.
-- Three temporary `fastboot boot` attempts returned to Android on slot A. Two reported a Windows USB read error during handoff; one reported `Booting OKAY`. Android later reported `lk_crash`, but no LK exception registers were captured.
-- No boot partition was persistently flashed or erased, no slot was changed, and no data wipe was performed for these attempts.
+| Area | Status | What that means |
+|---|---|---|
+| Chopin smoke image | 🟡 Built and checked offline | Packaging checks pass; this does not prove the phone booted HakiOS. |
+| Android component matching | ✅ Verified offline | Kernel, ramdisk, recovery DTBO, and DTB match the stock image in the documented comparisons. |
+| AVB footer | ✅ Hash checked; unsigned | Development artifact only; not OEM-signed and not a release image. |
+| Screen diagnostics | 🟡 Implemented, output not captured | The logger can help only if execution reaches it. |
+| MT6891 UFS in loader | 🔴 Prototype only | Host-side parsing and interfaces exist; target UFS reads are not validated. |
+| Persistent flash readiness | ⛔ Not ready | Handoff, memory ownership, UFS, and recovery questions remain. |
 
-**Readiness: NOT READY for a persistent flash or a working-port claim.** A USB handoff error and the `lk_crash` boot reason are symptoms, not a root-cause diagnosis.
+### 📲 Temporary boot attempts
 
-## What has been worked on
+| Attempt | Host-side result | Phone afterward | What we can conclude |
+|---|---|---|---|
+| 1 | Image transfer succeeded; USB read error during handoff | Android, slot A; `lk_crash` observed | Failure stage unknown. |
+| 2 | Fastboot reported `Booting OKAY` | Android, slot A; diagnostic text was not captured | We cannot prove the loader or XNU was reached. |
+| 3 | Image transfer succeeded; same USB read error | Android, slot A; `lk_crash` observed | USB error alone does not identify the cause. |
 
-### Boot image and chainback
+No boot partition was persistently flashed or erased for these attempts. No slot change or data wipe was performed. The USB error and `lk_crash` reason are symptoms, not an LK exception diagnosis.
 
-The Chopin smoke path starts from the HyperOS 2.0.205.0 boot image. Offline checks compare its Android components with the candidate and validate the candidate's structure and payload. The loader source was adjusted to separate its stack from the copied chain stub and to clean the copied kernel range from D-cache, with barriers and instruction-cache invalidation before branching.
+## 🧪 What was built and checked
 
-The intended address layout in the current source is:
+<details>
+<summary>📦 Boot image, stock components, and chainback</summary>
 
-| Region | Address range / start | Current interpretation |
+- The source is the Chopin HyperOS 2.0.205.0 `boot.img`; the stock image is 128 MiB.
+- Offline verification found the decompressed Android kernel (42,188,816 bytes), ramdisk, recovery DTBO, and DTB byte-identical to the source image.
+- The diagnostic candidate has a locally verified SHA-256 AVB hash footer using the `NONE` algorithm. It is unsigned and intended only as a development artifact.
+- The loader stack was separated from the copied chain stub. The copied-kernel path was updated to clean D-cache, apply barriers, and invalidate instruction cache before branching.
+- The current chainback design saves and passes the incoming DTB pointer to the stock Android kernel. A live trace proving LK's actual DTB pointer or relocation has not been captured.
+- The diagnostic image is not stored in this repository. Local candidate SHA-256 recorded in the report: `144596d74319d460463ac30f9548677d31534df880aa302c4e0cc4cc72bcb4d6`.
+
+</details>
+
+<details>
+<summary>🧠 Loader and memory-map work</summary>
+
+The current source layout separates the stack from the stub and kernel destination:
+
+| Region | Proposed physical range / start | Notes |
 |---|---:|---|
-| Loader stack | `[0x40068000, 0x40070000)` | 32 KiB stack, growing down from `0x40070000` |
-| Separation gap | `[0x40070000, 0x40078000)` | 32 KiB gap |
-| Chain-stub destination | starts at `0x40078000` | Copied position-independent stub |
-| Android kernel destination | starts at `0x40080000` | Stock ARM64 Image load address |
-| Configured XNU window | `[0x140000000, 0x21afd0000)` | Proposed high-memory XNU range |
+| Loader stack | `[0x40068000, 0x40070000)` | 32 KiB; grows down from `0x40070000`. |
+| Gap | `[0x40070000, 0x40078000)` | 32 KiB separation. |
+| Chain stub | starts at `0x40078000` | Small copied position-independent routine. |
+| Android kernel destination | starts at `0x40080000` | Stock ARM64 Image load address used by the design. |
+| Configured XNU window | `[0x140000000, 0x21afd0000)` | Proposed high-memory region; runtime ownership is not fully proven. |
 
-This is a **design map**, not proof that LK leaves every range free at runtime. The captured Android memory map is post-Linux evidence and cannot establish LK-time ownership. Dynamic memory reservations and some mblock placement details remain unresolved.
+These are **design addresses**, not proof that LK leaves every range free. Linux's later `/proc/iomem` view cannot establish all memory ownership at LK handoff, and dynamic reservations still need resolution.
 
-### Storage and UFS
+</details>
 
-The repository now has read-only interfaces and host-side parsing/test code for GPT, UFS request structures, UFSHCI transfer construction, and APFS superblocks. These pieces help build and review a future Chopin storage path; they do **not** constitute a validated MT6891 UFS driver in LK. The current smoke path does not initialize or read Chopin UFS.
+<details>
+<summary>💾 UFS, GPT, and APFS prototypes</summary>
 
-Storage sizing was also reviewed offline. The current `super` layout cannot hold the full APFS system image, and shrinking `/data` is not proven safe for this device's F2FS/device-mapper setup. No proposed partition change was applied to the phone.
+- Read-only interfaces and host-side code cover GPT parsing/CRC checks, UFS request structures, UFSHCI transfer construction, and APFS superblock parsing.
+- Host tests help review those parsers; they do not prove an MT6891 UFS driver works in LK.
+- The current smoke path does not initialize Chopin UFS.
+- Offline sizing found that the existing `super` layout cannot hold the full APFS system image. Shrinking `/data` is not proven safe for this device's F2FS/device-mapper setup; no partition change was applied.
 
-### Diagnostic work
+</details>
 
-The diagnostic image uses a screen logger to show loader progress and selected handoff or exception details if execution reaches that code. It cannot report an LK exception that happens before the loader starts. The logger's screen output was not saved, and the available pstore data does not contain an LK register dump. Therefore the exact failure point is still unknown.
+## 🚧 What is still unknown
 
-## What remains unverified
+1. **Failure stage:** no captured screen output or LK register dump tells us whether the loader starts.
+2. **Memory ownership:** LK-time availability of the proposed low-memory addresses and dynamic reservations is not established.
+3. **Kernel handoff:** LK's actual DTB pointer/relocation, entry EL, MMU/cache state, and secondary-core state are not confirmed by a live trace.
+4. **UFS:** Chopin-specific clocks, resets, DMA limits, coherency, and command completion are not validated in the loader.
+5. **Storage plan:** a complete APFS system and a proven recovery path have not been established.
+6. **Crash cause:** `lk_crash` and Windows USB error 31 do not identify the failing instruction or subsystem.
 
-1. Whether the temporary boot reaches the Chopin loader, and the exact point where execution stops.
-2. LK's actual runtime ownership of the proposed low-memory loader area and all dynamic reservations.
-3. The exact LK-to-loader and LK-to-kernel DTB pointers, relocation behavior, entry exception level, and MMU/cache state.
-4. Chopin-specific UFS initialization, clocks/resets, DMA limits and cache-coherency behavior in the loader.
-5. Whether a complete HakiOS/APFS system can be provisioned within the available storage layout with a safe recovery route.
-6. Why fastboot's handoff result varied between attempts and what caused the `lk_crash` boot reason.
+**Do not treat a successful build, a valid image footer, or a fastboot `OKAY` as proof of a successful HakiOS boot.**
 
-Treat every item above as unknown until a cited source, offline artifact, or safe read-only observation proves it. A successful build, a valid image footer, or a fastboot `OKAY` message does not prove that HakiOS booted.
+<a id="memory-layout-under-review"></a>
 
-## Suggested starting order for another developer
+## 🗺️ Memory layout under review
 
-1. Read [the detailed progress and failure analysis](docs/chopin-project-progress-and-failure-analysis-2026-12-02.md) for evidence, image checks, attempt results, and the reason the project is not ready to flash.
-2. Read [the Chopin UFS porting notes](docs/chopin-ufs-porting.md) and [the storage provisioning gate](docs/chopin-storage-provisioning-gate.md) before changing storage code or proposing partition work.
-3. Review the Chopin-specific build and verification tools, especially `tools/build_chopin_smoke.sh` and `tools/verify_chopin_candidate.py`.
-4. Keep device-specific facts tied to Chopin evidence. Do not copy addresses, partition values, or initialization sequences from the Infinix MT6768 port or other reference phones.
-5. Do not treat the diagnostic image as a release or flash target. Resolve the handoff and memory-ownership unknowns first.
+<details>
+<summary>Show the current proposed address map and caveats</summary>
 
-## Repository map
+```text
+0x40068000 ┌─────────────────────────────┐
+           │ Loader stack, 32 KiB        │ grows downward
+0x40070000 ├─────────────────────────────┤
+           │ 32 KiB separation gap       │
+0x40078000 ├─────────────────────────────┤
+           │ Copied chain stub           │
+0x40080000 ├─────────────────────────────┤
+           │ Stock Android kernel target │
+           │                             │
+           └─────────────────────────────┘
+
+XNU design window: [0x140000000, 0x21afd0000)
+```
+
+The layout avoids overlap among the listed loader objects by construction. It does **not** prove that LK, firmware, or a reserved-memory allocation does not already own those physical ranges at runtime.
+
+</details>
+
+## 🧰 Start here as a contributor
+
+1. Read the [full progress and failure analysis](docs/chopin-project-progress-and-failure-analysis-2026-12-02.md).
+2. Read the [Chopin UFS porting notes](docs/chopin-ufs-porting.md).
+3. Read the [storage provisioning gate](docs/chopin-storage-provisioning-gate.md) before proposing partition changes.
+4. Review `tools/build_chopin_smoke.sh` and `tools/verify_chopin_candidate.py` for the offline smoke build and image checks.
+5. Keep every Chopin-specific value tied to evidence from Chopin. Mark assumptions explicitly; do not import Infinix values.
+6. Resolve the unknowns above before proposing a persistent device test.
+
+<details>
+<summary>📂 Repository map</summary>
 
 | Path | Purpose |
 |---|---|
-| `docs/chopin-project-progress-and-failure-analysis-2026-12-02.md` | Main status report and detailed failure analysis |
-| `docs/chopin-ufs-porting.md` | Chopin UFS evidence, prototype status, and blockers |
+| `docs/chopin-project-progress-and-failure-analysis-2026-12-02.md` | Main status report, evidence, test outcomes, and blockers |
+| `docs/chopin-ufs-porting.md` | Chopin UFS evidence and implementation status |
 | `docs/chopin-storage-provisioning-gate.md` | Storage capacity and safety constraints |
-| `mtkloader/` | Loader, chainback, and read-only storage prototypes |
-| `tools/` | Offline build, parser tests, and candidate verification |
+| `mtkloader/` | Loader, chainback, and storage prototypes |
+| `tools/` | Offline builds, parser tests, and candidate verification |
+| `docs/mtk-porting.md` | General porting notes originally written from the MT6768 project |
 
-## Why Infinix appears in older files
+</details>
 
-This repository began from the upstream [HakiOS XNU project](https://github.com/oosexgang/hakios-xnu-kernel), whose working MediaTek target was the **Infinix Hot 20 (X6826B, MT6768)**. Its earlier documentation and device-specific code remain in the tree as project history and reference material. They describe a different phone and must not be mistaken for completed POCO X3 GT support. The Chopin work and its current limitations are identified in the documents listed above.
+## 🐘 Why Infinix appears here
 
-## Files intentionally not included
+This repository began from the upstream [HakiOS XNU project](https://github.com/oosexgang/hakios-xnu-kernel), whose earlier MediaTek target was the **Infinix Hot 20 (X6826B, MT6768)**. Some older code and documentation remain as project history and reference material. They describe another phone; they are **not completed POCO X3 GT support** and their board values must not be reused for Chopin.
 
-This repository contains source, tests, and sanitized notes. It does not contain the phone's partition backups, IMEI/calibration data, raw device logs, firmware dumps, or generated boot images. The diagnostic boot image is a local artifact, not a release download.
+## 🔒 Safety and repository contents
+
+This repository contains source code, tests, and sanitized engineering notes. It intentionally excludes partition backups, IMEI/calibration data, raw device logs, firmware dumps, and generated boot images. The local diagnostic image is not a release download. Current readiness remains **NOT READY for persistent flashing**.
